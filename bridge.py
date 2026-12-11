@@ -14,6 +14,8 @@ Variáveis de ambiente:
   NIMBUS_NTFY_URL       servidor ntfy (padrão https://ntfy.sh)
   NIMBUS_URL_FILE       onde gravar o endereço público (padrão /content/nimbus_url.txt)
   NIMBUS_OUTPUT_DIR     saídas do ComfyUI (padrão: /content/nimbus-output)
+  NIMBUS_STAGING_DIR    disco local onde os downloads de modelos são baixados antes de
+                        irem para a pasta de modelos (no Drive) (padrão: /content/nimbus-staging)
   NIMBUS_SHUTDOWN_FLAG  arquivo que o notebook observa para encerrar a sessão
   NIMBUS_BRIDGE_PORT    porta do bridge (padrão 8189)
   NIMBUS_COMFY_PORT     porta do ComfyUI (padrão 8188)
@@ -48,13 +50,14 @@ from fastapi import Depends, FastAPI, HTTPException, Query, Request, WebSocket, 
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel
 
-BRIDGE_VERSION = "1.1.0"
+BRIDGE_VERSION = "1.2.0"
 
 TOKEN = os.environ.get("NIMBUS_BRIDGE_TOKEN", "")
 COMFY_DIR = Path(os.environ.get("NIMBUS_COMFY_DIR", "ComfyUI")).resolve()
 COMFY_PORT = int(os.environ.get("NIMBUS_COMFY_PORT", "8188"))
 BRIDGE_PORT = int(os.environ.get("NIMBUS_BRIDGE_PORT", "8189"))
 OUTPUT_DIR = Path(os.environ.get("NIMBUS_OUTPUT_DIR", "/content/nimbus-output"))
+STAGING_DIR = Path(os.environ.get("NIMBUS_STAGING_DIR", "/content/nimbus-staging"))
 TUNNEL_TOKEN = os.environ.get("NIMBUS_TUNNEL_TOKEN", "")
 QUICK_TUNNEL = not TUNNEL_TOKEN and os.environ.get("NIMBUS_QUICK_TUNNEL", "0") == "1"
 NTFY_URL = os.environ.get("NIMBUS_NTFY_URL", "https://ntfy.sh").rstrip("/")
@@ -119,72 +122,252 @@ logs = LogHub()
 
 # ---------------------------------------------------------------- processos
 
-class ManagedProcess:
-    """Processo filho com stdout/stderr indo para o LogHub e reinício."""
+SIGKILL = getattr(signal, "SIGKILL", signal.SIGTERM)  # Windows (testes) não tem SIGKILL
 
-    def __init__(self, name: str, argv_factory, cwd: Path | None = None, env: dict[str, str] | None = None, on_line=None):
+
+# Carregado uma vez aqui: entre o fork e o exec o filho não pode importar nem carregar
+# bibliotecas (outra thread pode estar segurando o lock de import e o filho travaria).
+_PRCTL = None
+if sys.platform.startswith("linux"):
+    with contextlib.suppress(Exception):
+        import ctypes
+
+        _PRCTL = ctypes.CDLL("libc.so.6", use_errno=True).prctl
+
+
+def _die_with_parent() -> None:
+    """Roda no filho antes do exec: no Linux, o filho recebe SIGTERM se o bridge morrer.
+    Sem isso, um ComfyUI órfão de um bridge anterior segura a porta 8188 e o novo
+    ComfyUI morre com "Port 8188 is already in use"."""
+    if _PRCTL is not None:
+        _PRCTL(1, signal.SIGTERM)  # PR_SET_PDEATHSIG
+
+
+def _signal_tree(pid: int, sig: int) -> None:
+    """Sinaliza o processo e os filhos dele (os que o ComfyUI abrir). Usa o grupo só
+    quando o processo é o líder de um grupo próprio; senão, processo a processo."""
+    if hasattr(os, "killpg"):
+        try:
+            pgid = os.getpgid(pid)
+        except ProcessLookupError:
+            return
+        if pgid == pid and pgid != os.getpgrp():
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pgid, sig)
+            return
+    with contextlib.suppress(psutil.Error):
+        parent = psutil.Process(pid)
+        for p in [*parent.children(recursive=True), parent]:
+            with contextlib.suppress(psutil.Error):
+                p.send_signal(sig) if hasattr(os, "killpg") else (p.kill() if sig != signal.SIGTERM else p.terminate())
+
+
+def pids_listening(port: int) -> set[int]:
+    pids: set[int] = set()
+    try:
+        for c in psutil.net_connections(kind="tcp"):
+            if c.laddr and c.laddr.port == port and c.status == psutil.CONN_LISTEN and c.pid and c.pid != os.getpid():
+                pids.add(c.pid)
+    except (psutil.Error, OSError):
+        pass
+    return pids
+
+
+def port_busy(port: int) -> bool:
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.settimeout(0.5)
+        return s.connect_ex(("127.0.0.1", port)) == 0
+
+
+async def free_port(port: int, who: str, timeout: float = 15) -> bool:
+    """Encerra quem estiver ouvindo na porta (um ComfyUI antigo) e espera ela liberar."""
+    if not port_busy(port):
+        return True
+    pids = pids_listening(port)
+    names = []
+    for pid in pids:
+        with contextlib.suppress(psutil.Error):
+            names.append(f"{psutil.Process(pid).name()} (pid {pid})")
+    logs.push("bridge", f"[{who}] a porta {port} está ocupada por {', '.join(names) or 'outro processo'}; encerrando o processo antigo")
+    for pid in pids:
+        _signal_tree(pid, signal.SIGTERM)
+    if not pids and shutil.which("fuser"):
+        subprocess.run(["fuser", "-k", f"{port}/tcp"], capture_output=True)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.5)
+        if not port_busy(port):
+            return True
+    for pid in pids_listening(port):
+        _signal_tree(pid, SIGKILL)
+    await asyncio.sleep(1)
+    if port_busy(port) and shutil.which("fuser"):
+        subprocess.run(["fuser", "-k", f"{port}/tcp"], capture_output=True)
+        await asyncio.sleep(1)
+    ok = not port_busy(port)
+    if not ok:
+        logs.push("bridge", f"[{who}] não consegui liberar a porta {port}")
+    return ok
+
+
+# Reinício automático: espera crescente entre tentativas e desiste depois de muitas
+# quedas seguidas (aí o app mostra "caiu" com o motivo e o botão Reiniciar).
+RESTART_BACKOFF = [3, 10, 30, 60, 120]
+MAX_AUTO_RESTARTS = 5
+CRASH_WINDOW = 15 * 60
+
+
+class ManagedProcess:
+    """Processo filho com stdout/stderr indo para o LogHub, um único dono do ciclo de
+    vida (lock) e registro da última saída inesperada."""
+
+    def __init__(
+        self,
+        name: str,
+        argv_factory,
+        cwd: Path | None = None,
+        env: dict[str, str] | None = None,
+        on_line=None,
+        port: int | None = None,
+    ):
         self.name = name
         self.argv_factory = argv_factory
         self.cwd = cwd
         self.env = env
         self.on_line = on_line
+        self.port = port
         self.proc: asyncio.subprocess.Process | None = None
         self.started_at: float | None = None
         self.restarts = 0
         self._reader: asyncio.Task | None = None
         self.stopping = False
+        self.lock = asyncio.Lock()
+        self.tail: collections.deque[str] = collections.deque(maxlen=40)
+        self.last_exit: dict[str, Any] | None = None
+        self.crash_times: list[float] = []
+        self.gave_up = False
 
     @property
     def running(self) -> bool:
         return self.proc is not None and self.proc.returncode is None
 
     async def start(self) -> None:
+        async with self.lock:
+            await self._start()
+
+    async def stop(self, timeout: float = 10) -> None:
+        async with self.lock:
+            await self._stop(timeout)
+
+    async def restart(self) -> None:
+        async with self.lock:
+            await self._stop()
+            self.restarts += 1
+            await self._start()
+
+    async def _start(self) -> None:
         if self.running:
+            return
+        # Sobras do processo anterior (filhos no mesmo grupo) e quem estiver na porta.
+        # O processo antigo já foi recolhido, então mata o grupo pelo id guardado no spawn
+        # (start_new_session: o id do grupo é o pid do processo).
+        if self.proc is not None and hasattr(os, "killpg"):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(self.proc.pid, SIGKILL)
+        if self.port and not await free_port(self.port, self.name):
+            self._record_exit(None, f"a porta {self.port} continua ocupada")
             return
         argv = self.argv_factory()
         logs.push("bridge", f"[{self.name}] iniciando: {' '.join(argv[:3])}…")
         self.stopping = False
+        self.tail.clear()
+        kwargs: dict[str, Any] = {"start_new_session": True}
+        if sys.platform.startswith("linux"):
+            kwargs["preexec_fn"] = _die_with_parent
         self.proc = await asyncio.create_subprocess_exec(
             *argv,
             cwd=str(self.cwd) if self.cwd else None,
             env={**os.environ, **(self.env or {})},
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
-            start_new_session=True,
+            **kwargs,
         )
         self.started_at = time.time()
-        self._reader = asyncio.create_task(self._read())
+        self._reader = asyncio.create_task(self._read(self.proc))
+        self._waiter = asyncio.create_task(self._wait(self.proc, self._reader))
 
-    async def _read(self) -> None:
-        assert self.proc and self.proc.stdout
-        async for raw in self.proc.stdout:
+    def _record_exit(self, code: int | None, reason: str | None = None) -> None:
+        now = time.time()
+        lines = [line for line in self.tail if line.strip()][-20:]
+        if reason:
+            lines.append(reason)
+        self.last_exit = {"code": code, "at": now, "tail": lines}
+        self.crash_times = [t for t in self.crash_times if now - t < CRASH_WINDOW] + [now]
+        if len(self.crash_times) > MAX_AUTO_RESTARTS:
+            self.gave_up = True
+        logs.push("bridge", f"[{self.name}] terminou com código {code}" + (f": {reason}" if reason else ""))
+
+    async def _read(self, proc: asyncio.subprocess.Process) -> None:
+        assert proc.stdout
+        async for raw in proc.stdout:
             text = raw.decode("utf-8", "replace")
+            self.tail.append(text.rstrip("\n"))
             logs.push(self.name, text)
             if self.on_line:
                 self.on_line(text)
-        code = await self.proc.wait()
-        if not self.stopping:
-            logs.push("bridge", f"[{self.name}] terminou com código {code}")
 
-    async def stop(self, timeout: float = 10) -> None:
+    async def _wait(self, proc: asyncio.subprocess.Process, reader: asyncio.Task) -> None:
+        """Registra a saída pelo fim do processo, não pelo fim do stdout: um neto que
+        herdou o pipe pode mantê-lo aberto depois que o ComfyUI morreu."""
+        code = await proc.wait()
+        with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(reader), 2)  # últimas linhas do log
+        if not self.stopping and proc is self.proc:
+            self._record_exit(code)
+
+    async def _stop(self, timeout: float = 10) -> None:
         if not self.running:
             return
         assert self.proc
         self.stopping = True
-        try:
-            os.killpg(self.proc.pid, signal.SIGTERM)
-        except ProcessLookupError:
-            return
+        _signal_tree(self.proc.pid, signal.SIGTERM)
         try:
             await asyncio.wait_for(self.proc.wait(), timeout)
         except asyncio.TimeoutError:
-            os.killpg(self.proc.pid, signal.SIGKILL)
+            _signal_tree(self.proc.pid, SIGKILL)
             await self.proc.wait()
 
-    async def restart(self) -> None:
-        await self.stop()
-        self.restarts += 1
-        await self.start()
+    def restart_due(self, now: float | None = None, give_up: bool = True) -> bool:
+        """Caiu sozinho e já passou a espera da tentativa atual. Com give_up=False
+        (túnel) nunca desiste, só espera."""
+        if self.running or self.stopping or (give_up and self.gave_up) or self.lock.locked() or not self.last_exit:
+            return False
+        if self.started_at and self.last_exit["at"] < self.started_at:
+            return False  # a saída registrada é de antes do processo atual
+        now = time.time() if now is None else now
+        wait = RESTART_BACKOFF[min(len(self.crash_times), len(RESTART_BACKOFF)) - 1]
+        return now - self.last_exit["at"] >= wait
+
+    def state(self, ready: bool) -> str:
+        if ready:
+            return "ready"
+        if self.running:
+            return "starting"
+        if self.last_exit:
+            return "crashed" if self.gave_up else "restarting"
+        return "stopped"
+
+    def public(self, ready: bool) -> dict[str, Any]:
+        return {
+            "running": self.running,
+            "ready": ready,
+            "state": self.state(ready),
+            "restarts": self.restarts,
+            "startedAt": self.started_at,
+            "lastExit": self.last_exit,
+        }
 
 
 def comfy_argv() -> list[str]:
@@ -274,7 +457,7 @@ def on_tunnel_line(text: str) -> None:
         task.add_done_callback(_background.discard)
 
 
-comfy = ManagedProcess("comfyui", comfy_argv, cwd=COMFY_DIR)
+comfy = ManagedProcess("comfyui", comfy_argv, cwd=COMFY_DIR, port=COMFY_PORT)
 tunnel = ManagedProcess("cloudflared", cloudflared_argv, on_line=on_tunnel_line)
 
 
@@ -287,14 +470,29 @@ async def comfy_ready() -> bool:
         return False
 
 
+async def supervise_once() -> None:
+    """Um passo do supervisor (o único que reinicia processos sozinho)."""
+    if SHUTDOWN_FLAG.exists():
+        return
+    # Túnel: sempre tenta de novo (sem ele o app não alcança o Colab), com espera crescente.
+    if (TUNNEL_TOKEN or QUICK_TUNNEL) and tunnel.restart_due(give_up=False):
+        logs.push("bridge", "[cloudflared] caiu; reiniciando")
+        await tunnel.restart()
+    if SPAWN_COMFY and comfy.restart_due():
+        n = len(comfy.crash_times)
+        logs.push("bridge", f"[comfyui] parou sozinho; reiniciando (tentativa {n} de {MAX_AUTO_RESTARTS})")
+        await comfy.restart()
+
+
 async def watchdog() -> None:
-    """Reinicia o cloudflared se ele cair. O ComfyUI só reinicia por pedido do app,
-    para o estado "caiu" aparecer na interface."""
+    """Reinicia o cloudflared e o ComfyUI quando caem, com espera crescente. Depois de
+    muitas quedas seguidas o ComfyUI fica parado e o app mostra "caiu" com o motivo."""
     while True:
-        await asyncio.sleep(5)
-        if (TUNNEL_TOKEN or QUICK_TUNNEL) and not tunnel.running and not tunnel.stopping:
-            logs.push("bridge", "[cloudflared] caiu; reiniciando")
-            await tunnel.restart()
+        await asyncio.sleep(2)
+        try:
+            await supervise_once()
+        except Exception as e:  # noqa: BLE001 — o supervisor não pode morrer
+            logs.push("bridge", f"[supervisor] erro: {e}")
 
 
 # ---------------------------------------------------------------- app
@@ -303,6 +501,8 @@ async def watchdog() -> None:
 async def lifespan(_app: FastAPI):
     if not TOKEN:
         logs.push("bridge", "AVISO: NIMBUS_BRIDGE_TOKEN vazio; todas as requisições serão recusadas")
+    # Sobras de downloads interrompidos por um bridge anterior (nenhum está ativo agora).
+    await asyncio.to_thread(shutil.rmtree, STAGING_DIR, True)
     if SPAWN_COMFY:
         await comfy.start()
     if TUNNEL_TOKEN or QUICK_TUNNEL:
@@ -409,12 +609,7 @@ async def sys_status() -> dict[str, Any]:
     ready = await comfy_ready()
     return {
         "bridge": BRIDGE_VERSION,
-        "comfy": {
-            "running": comfy.running,
-            "ready": ready,
-            "restarts": comfy.restarts,
-            "startedAt": comfy.started_at,
-        },
+        "comfy": comfy.public(ready),
         "tunnel": {"running": tunnel.running, "quick": QUICK_TUNNEL, "url": PUBLIC_URL},
         "gpu": await asyncio.to_thread(_gpu),
         "ram": {"used": vm.total - vm.available, "total": vm.total},
@@ -450,6 +645,9 @@ async def sys_logs(ws: WebSocket, backlog: int = Query(500, ge=0, le=5000)) -> N
 
 @app.post("/sys/restart", dependencies=auth)
 async def sys_restart() -> dict[str, Any]:
+    # Pedido do usuário: zera as tentativas automáticas.
+    comfy.gave_up = False
+    comfy.crash_times = []
     await comfy.restart()
     return {"ok": True, "restarts": comfy.restarts}
 
@@ -586,8 +784,8 @@ async def list_models() -> dict[str, Any]:
                     items.append(
                         {
                             "folder": folder,
-                            "name": str(f.relative_to(base)),
-                            "path": str(f.relative_to(root)),
+                            "name": f.relative_to(base).as_posix(),
+                            "path": f.relative_to(root).as_posix(),
                             "size": st.st_size,
                             "modified": st.st_mtime,
                         }
@@ -622,7 +820,8 @@ async def move_model(body: MoveBody) -> dict[str, Any]:
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst = dst_dir / src.name
     await asyncio.to_thread(shutil.move, str(src), str(dst))
-    return {"ok": True, "path": str(dst.relative_to(models_root()))}
+    # A pasta de modelos pode ser um link para o Drive: compara pelo caminho real.
+    return {"ok": True, "path": str(dst.relative_to(models_root().resolve()))}
 
 
 @dataclass
@@ -637,13 +836,14 @@ class Download:
     speed: float = 0
     error: str | None = None
     started: float = field(default_factory=time.time)
+    saving: bool = False  # baixado; gravando na pasta de modelos (Drive)
     task: asyncio.Task | None = None
     proc: asyncio.subprocess.Process | None = None
 
     def public(self) -> dict[str, Any]:
         return {
             k: getattr(self, k)
-            for k in ("id", "url", "folder", "filename", "status", "total", "done", "speed", "error", "started")
+            for k in ("id", "url", "folder", "filename", "status", "total", "done", "speed", "error", "started", "saving")
         }
 
 
@@ -670,17 +870,56 @@ def _filename_from_headers(cd: str | None) -> str | None:
     return None
 
 
+def safe_filename(name: str | None) -> str:
+    """Nome vindo do servidor remoto: sem pastas, sem "..", sem vazio."""
+    base = Path((name or "").replace("\\", "/")).name.strip()
+    if not base or base in (".", ".."):
+        raise RuntimeError("o servidor não informou um nome de arquivo válido")
+    return base
+
+
+def commit_file(src: Path, dest: Path) -> None:
+    """Leva o arquivo baixado no disco local para a pasta de modelos (no Drive).
+    Copia para um ".nimbus-part" e só então renomeia: se a sessão cair no meio,
+    não fica um modelo pela metade com o nome certo."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.replace(src, dest)  # mesmo disco
+        return
+    except OSError:
+        pass
+    part = dest.with_name(dest.name + ".nimbus-part")
+    try:
+        with src.open("rb") as fi, part.open("wb") as fo:
+            shutil.copyfileobj(fi, fo, 16 << 20)
+            fo.flush()
+            os.fsync(fo.fileno())
+        os.replace(part, dest)
+    except BaseException:
+        part.unlink(missing_ok=True)  # Drive cheio ou erro de E/S: não deixa lixo
+        raise
+    src.unlink(missing_ok=True)
+
+
 async def _run_download(d: Download, headers: dict[str, str]) -> None:
     dest_dir = safe_join(models_root(), d.folder)
     dest_dir.mkdir(parents=True, exist_ok=True)
+    # Baixa no disco local da VM (rápido e sem escrita aleatória no Drive) e só no fim
+    # grava na pasta de modelos, que fica no Drive e sobrevive à próxima sessão.
+    stage = STAGING_DIR / d.id
+    stage.mkdir(parents=True, exist_ok=True)
     d.status = "downloading"
     try:
         aria = shutil.which("aria2c")
         if aria:
-            await _download_aria2(d, aria, dest_dir, headers)
+            await _download_aria2(d, aria, stage, headers)
         else:
-            await _download_httpx(d, dest_dir, headers)
+            await _download_httpx(d, stage, headers)
         if d.status != "cancelled":
+            d.saving = True
+            logs.push("bridge", f"Gravando no Drive: {d.folder}/{d.filename}")
+            await asyncio.to_thread(commit_file, stage / d.filename, dest_dir / d.filename)
+            d.saving = False
             d.status = "done"
             logs.push("bridge", f"Download concluído: {d.folder}/{d.filename}")
     except asyncio.CancelledError:
@@ -689,6 +928,9 @@ async def _run_download(d: Download, headers: dict[str, str]) -> None:
         d.status = "error"
         d.error = str(e)
         logs.push("bridge", f"Download falhou ({d.url}): {e}")
+    finally:
+        d.saving = False
+        await asyncio.to_thread(shutil.rmtree, stage, True)
 
 
 async def _resolve(d: Download, headers: dict[str, str]) -> tuple[str, int]:
@@ -697,7 +939,7 @@ async def _resolve(d: Download, headers: dict[str, str]) -> tuple[str, int]:
         async with c.stream("GET", d.url, headers=headers) as r:
             r.raise_for_status()
             name = d.filename or _filename_from_headers(r.headers.get("content-disposition")) or Path(r.url.path).name
-            return name, int(r.headers.get("content-length") or 0)
+            return safe_filename(name), int(r.headers.get("content-length") or 0)
 
 
 async def _download_aria2(d: Download, aria: str, dest_dir: Path, headers: dict[str, str]) -> None:
@@ -713,6 +955,7 @@ async def _download_aria2(d: Download, aria: str, dest_dir: Path, headers: dict[
         "--continue=true",
         "--allow-overwrite=true",
         "--auto-file-renaming=false",
+        "--file-allocation=falloc",
         "-d",
         str(dest_dir),
         "-o",
@@ -743,7 +986,7 @@ async def _download_httpx(d: Download, dest_dir: Path, headers: dict[str, str]) 
     async with httpx.AsyncClient(follow_redirects=True, timeout=httpx.Timeout(60, connect=15)) as c:
         async with c.stream("GET", d.url, headers=headers) as r:
             r.raise_for_status()
-            d.filename = d.filename or _filename_from_headers(r.headers.get("content-disposition")) or Path(r.url.path).name
+            d.filename = safe_filename(d.filename or _filename_from_headers(r.headers.get("content-disposition")) or Path(r.url.path).name)
             d.total = int(r.headers.get("content-length") or 0)
             tmp = dest_dir / (d.filename + ".part")
             last_t, last = time.time(), 0
@@ -780,6 +1023,8 @@ async def cancel_download(did: str) -> dict[str, Any]:
     d = downloads.get(did)
     if not d:
         raise HTTPException(404, "download não encontrado")
+    if d.saving:
+        raise HTTPException(409, "o modelo já foi baixado e está sendo gravado no Drive; espere terminar e apague se não quiser")
     if d.status in ("queued", "downloading"):
         d.status = "cancelled"
         if d.proc and d.proc.returncode is None:
@@ -900,7 +1145,7 @@ async def update_node(name: str) -> dict[str, Any]:
 async def toggle_node(name: str) -> dict[str, Any]:
     """Liga/desliga renomeando a pasta (o ComfyUI ignora pastas *.disabled)."""
     d = safe_join(nodes_root(), name)
-    if not d.is_dir() or d == nodes_root():
+    if not d.is_dir() or d == nodes_root().resolve():
         raise HTTPException(404, "node não encontrado")
     new = d.with_name(d.name.removesuffix(".disabled")) if d.name.endswith(".disabled") else d.with_name(d.name + ".disabled")
     if new.exists():
@@ -913,7 +1158,7 @@ async def toggle_node(name: str) -> dict[str, Any]:
 @app.delete("/nodes/{name}", dependencies=auth)
 async def remove_node(name: str) -> dict[str, Any]:
     d = safe_join(nodes_root(), name)
-    if not d.is_dir() or d == nodes_root():
+    if not d.is_dir() or d == nodes_root().resolve():
         raise HTTPException(404, "node não encontrado")
     await asyncio.to_thread(shutil.rmtree, d)
     logs.push("nodes", f"Removido: {name}")
